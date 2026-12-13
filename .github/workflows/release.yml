@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Parse version from tag
+        id: version
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TAG -notmatch '^v(?<core>\d+\.\d+\.\d+)(?:-(?<pre>[0-9A-Za-z.-]+))?$') {
+            throw "Tag '$($env:TAG)' must match vX.Y.Z or vX.Y.Z-prerelease"
+          }
+          $core = $Matches['core']
+          $pre = $Matches['pre']
+          $full = if ($pre) { "$core-$pre" } else { $core }
+          "core=$core" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "full=$full" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$([bool]$pre)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - run: dotnet build TinyDLNAServer.slnx -c Release
+      - run: dotnet test TinyDLNAServer.slnx -c Release --no-restore
+      - run: dotnet format whitespace TinyDLNAServer.slnx --no-restore --verify-no-changes
+      - name: Publish Windows Native AOT
+        shell: pwsh
+        env:
+          VERSION_CORE: ${{ steps.version.outputs.core }}
+          VERSION_FULL: ${{ steps.version.outputs.full }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet publish src/TinyDLNAServer.App -c Release -r win-x64 `
+            -p:PublishAot=true `
+            -p:OptimizationPreference=Size `
+            -p:IlcTreatWarningsAsErrors=true `
+            -p:Version=$env:VERSION_FULL `
+            -p:AssemblyVersion="$($env:VERSION_CORE).0" `
+            -p:FileVersion="$($env:VERSION_CORE).0" `
+            -p:InformationalVersion=$env:VERSION_FULL `
+            -o artifacts/native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run the portable executable in isolation
+        shell: pwsh
+        run: ./tests/WindowsSmoke.ps1 -Executable ./artifacts/native/TinyDLNAServer.exe
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'artifacts/native/TinyDLNAServer.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) 'artifacts/native/SHA256SUMS.txt'),
+            "$hash  TinyDLNAServer.exe`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+      - name: Create draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseArgs = @(
+            'release', 'create', $env:TAG,
+            'artifacts/native/TinyDLNAServer.exe',
+            'artifacts/native/SHA256SUMS.txt',
+            '--repo', $env:REPO,
+            '--draft',
+            '--verify-tag',
+            '--title', "TinyDLNAServer $($env:TAG)",
+            '--generate-notes'
+          )
+          if ($env:PRERELEASE -eq 'True') {
+            $releaseArgs += '--prerelease'
+          }
+          & gh @releaseArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

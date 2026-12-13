@@ -1,6 +1,11 @@
 name: Verify
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    tags-ignore:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,6 +26,7 @@ jobs:
           dotnet-version: '10.0.x'
       - run: dotnet build TinyDLNAServer.slnx -c Release
       - run: dotnet test TinyDLNAServer.slnx -c Release --no-restore
+      - run: dotnet format whitespace TinyDLNAServer.slnx --no-restore --verify-no-changes
       - name: Check the Windows single-file build from macOS
         if: runner.os == 'macOS'
         run: >-
