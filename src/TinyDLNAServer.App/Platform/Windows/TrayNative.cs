@@ -80,5 +80,5 @@ internal sealed unsafe partial class Tray
     private static partial int MessageBoxW(nint window, string text, string title, uint type);
     [LibraryImport(Shell)] private static partial int Shell_NotifyIconW(uint command, IconData* icon);
     [LibraryImport(Shell, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial nint ShellExecuteW(nint window, string action, string file, nint args, nint cwd, int show);
+    private static partial nint ShellExecuteW(nint window, string action, string file, string? args, nint cwd, int show);
 }

@@ -9,7 +9,7 @@ The distribution target is a portable Windows x64 executable. LG webOS is the pr
 ## Set up a share
 
 1. Put `TinyDLNAServer.exe` in a writable folder and start it. The Japanese tray icon menu is available by right-clicking. The first launch creates `config.jsonc` next to the executable with a new UUID and no shares.
-2. Choose **設定ファイルを開く** (open configuration) or open the file in a UTF-8 text editor. Keep the generated `serverUuid`. Replace the empty `shares` array with a folder you want every allowed client to be able to read.
+2. Choose **設定ファイルを開く** (open configuration) or open the file in a UTF-8 text editor. The menu uses the associated application. If Windows reports no association for `.jsonc`, the server tries Notepad. Keep the generated `serverUuid`. Replace the empty `shares` array with a folder you want every allowed client to be able to read.
 
    ```json
    [
@@ -30,7 +30,7 @@ The generated file accepts comments and trailing commas. Unknown keys and invali
 | --- | --- |
 | `friendlyName`, `serverUuid` | Display name and device identity. Omission of the UUID derives an identity from the host and installation path. |
 | `shares` | Each entry requires a unique `name` and `path`. Relative paths start at the executable directory. Optional unique `id` defaults to a hash of the normalized path. Keep IDs stable and avoid reusing an ID for another library. |
-| `network.mode` | `auto` selects active, multicast-capable Private IPv4 interfaces with a gateway, including eligible Hyper-V external switches. Public, domain, and unknown profiles are excluded. `excludeInterfaces` removes named adapters in auto mode. |
+| `network.mode` | `auto` selects active, multicast-capable Private IPv4 interfaces with a gateway, including eligible Hyper-V external switches. Only connected profiles count. All must be Private. A public, domain or unknown profile excludes the adapter. `excludeInterfaces` removes named adapters in auto mode. |
 | `network.bindAddresses`, `network.interfaces` | In `explicit` mode either list selects active local IPv4 addresses. **This bypasses the profile and gateway checks.** Wildcards, multicast and link-local addresses are rejected. |
 | `network.allowedCidrs` | Adds IPv4 networks to the default same-subnet policy for HTTP and SSDP. Leave empty unless you intend to grant access across subnets. The /0 prefix is rejected. |
 | `network.port` | HTTP port from 1 to 65535. Changing the port interrupts playback. |
@@ -41,10 +41,14 @@ The generated file accepts comments and trailing commas. Unknown keys and invali
 
 Supported extensions are MP4, M4V, MKV, TS, M2TS, MTS, MPG, MPEG, AVI, MOV, WebM and WMV. There is no transcoding, external subtitle service, or UPnP event subscription (GENA). Clients that require events may need to reopen the server or may be incompatible.
 
+The device description, service descriptions and icons support `GET` and `HEAD`. Video responses use `Streaming` by default and honor a single `Interactive` or `Background` request in `transferMode.dlna.org`. All modes use the same transfer limits and priority.
+
 ## Operation and troubleshooting
 
 - **メディアを再スキャン** rescans the current roots. Missing roots are skipped at load time. Reload the configuration after reconnecting a drive.
-- **ログフォルダを開く** opens `logs`. Review `tinydlnaserver.log` for adapter decisions, port conflicts and scan counts. **ネットワーク待機中** means no eligible network was found. A network change interrupts active connections while access is rechecked.
+- **ログフォルダを開く** opens `logs`, creating it if needed. Review `tinydlnaserver.log` for adapter decisions, port conflicts and scan counts. **ネットワーク待機中** means no eligible network was found. A network change interrupts active connections while access is rechecked.
+- **自動検出制限あり** means an explicitly selected address is on loopback or an adapter without multicast support. HTTP stays available on that address. The server skips multicast discovery there but answers unicast searches when UDP is available. Other eligible adapters still advertise the server.
+- The tray shows a dialog for a fatal startup error or a duplicate launch. After startup, check the tray status and logs if Windows suppresses notifications.
 - Removing a share or changing its root interrupts its streams. A failed restart after a change to the access boundary leaves the server stopped. Correct the configuration and reload. The tray remains available.
 - **終了** stops the server. For diagnostics, `TinyDLNAServer.exe --console` runs in console mode. Stop with Ctrl+C. No startup registration is installed.
 
@@ -58,7 +62,7 @@ dotnet test TinyDLNAServer.slnx -c Release
 dotnet format whitespace TinyDLNAServer.slnx --no-restore --verify-no-changes
 ```
 
-The test project runs a standalone suite through MSBuild. Check its printed pass count and exit status. The suite uses temporary files and loopback HTTP. Development runs on macOS and Linux use the console and require explicit bindings for networking.
+The test project runs a standalone suite through MSBuild. Check its printed pass count and exit status. The suite uses temporary files and loopback HTTP. It tries to reserve UDP 1900 on loopback to exercise startup while that port is busy. Development runs on macOS and Linux use the console and require explicit bindings for networking.
 
 For a Windows x64 Native AOT build, use a Windows machine with the C++ desktop build tools and Windows SDK.
 

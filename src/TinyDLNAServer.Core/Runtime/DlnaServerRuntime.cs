@@ -3,6 +3,7 @@ using System.Net.Sockets;
 namespace TinyDLNAServer;
 
 internal enum ServerState { Starting, Running, Degraded, WaitingForNetwork, Reloading, Error, Stopping, Stopped }
+internal readonly record struct ServerUpdate(string Text, string? Notice, bool StartupError);
 
 internal sealed class DlnaServerRuntime
 {
@@ -13,7 +14,7 @@ internal sealed class DlnaServerRuntime
     private readonly Func<NetworkSettings, Binding[]> _select;
     private readonly Func<HostContext, Task<IAsyncDisposable>> _listen;
     private readonly ServerLog _log;
-    private readonly Action<string, string?> _update;
+    private readonly Action<ServerUpdate> _update;
     private readonly Timer _debounce;
     private readonly Lock _networkLock = new();
     private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -33,7 +34,7 @@ internal sealed class DlnaServerRuntime
     private int _configId;
 
     internal DlnaServerRuntime(IFileBoundaryVerifier boundary, Func<NetworkSettings, Binding[]> select,
-        ServerLog log, Action<string, string?> update, ICatalogScanner? scanner = null,
+        ServerLog log, Action<ServerUpdate> update, ICatalogScanner? scanner = null,
         Func<HostContext, Task<IAsyncDisposable>>? listen = null)
     {
         _boundary = boundary;
@@ -79,6 +80,7 @@ internal sealed class DlnaServerRuntime
     internal async Task ReloadConfigAsync(Func<Settings> load)
     {
         await _lifecycle.WaitAsync();
+        bool starting = _state == ServerState.Stopped;
         try
         {
             if (_shutdown != 0) return;
@@ -95,7 +97,7 @@ internal sealed class DlnaServerRuntime
             {
                 if (old == null) _state = ServerState.Error;
                 _log.Write($"設定の読み込みに失敗しました {ex.Message}", Level.Error);
-                Report("設定を確認してください。読み込みに失敗しました");
+                Report("設定を確認してください。読み込みに失敗しました", starting);
                 return;
             }
 
@@ -143,7 +145,7 @@ internal sealed class DlnaServerRuntime
             }
             Report();
         }
-        catch (Exception ex) { await FailAsync(ex); }
+        catch (Exception ex) { await FailAsync(ex, starting); }
         finally { _lifecycle.Release(); }
     }
 
@@ -241,7 +243,7 @@ internal sealed class DlnaServerRuntime
         _state = ServerState.WaitingForNetwork;
     }
 
-    private void Report(string? notice = null)
+    private void Report(string? notice = null, bool starting = false)
     {
         string text = _state switch
         {
@@ -252,16 +254,18 @@ internal sealed class DlnaServerRuntime
             ServerState.Stopped => "停止中",
             _ => "準備中"
         };
-        _update(text, notice ?? (_state == ServerState.WaitingForNetwork ? text : null));
+        if (_bindings.Any(nic => !nic.CanMulticast)) text += " 自動検出制限あり";
+        if (_state == ServerState.WaitingForNetwork) notice ??= text;
+        _update(new ServerUpdate(text, notice, starting && _state == ServerState.Error));
     }
 
-    private async Task FailAsync(Exception ex)
+    private async Task FailAsync(Exception ex, bool starting = false)
     {
         await CloseHostAsync();
         _log.Write($"サーバー起動失敗 {ex.Message}", Level.Error);
         _state = ex is OperationCanceledException && _network.IsCancellationRequested
             ? ServerState.WaitingForNetwork : ServerState.Error;
-        Report(_state == ServerState.Error ? "起動できません。設定とログを確認してください" : null);
+        Report(_state == ServerState.Error ? "起動できません。設定とログを確認してください" : null, starting);
     }
 
     private void ResetNetwork()

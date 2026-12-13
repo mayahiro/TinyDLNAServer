@@ -37,7 +37,7 @@ internal partial interface INetworkConnection : IDispatchSlots
     void GetNetwork(out INetwork network);
     void IsConnectedToInternet();
     void IsConnected();
-    void GetConnectivity();
+    void GetConnectivity(out int connectivity);
     void GetConnectionId();
     void GetAdapterId(out Guid adapter);
 }
@@ -96,6 +96,28 @@ internal sealed partial class NetworkEvents(Action changed) : INetworkEvents
     }
 }
 
+internal static class NetworkProfiles
+{
+    internal static void AddConnection(Dictionary<Guid, Profile> profiles, INetworkConnection connection)
+    {
+        connection.GetConnectivity(out int connectivity);
+        // Only NLM_CONNECTIVITY_DISCONNECTED is inactive. A local-only LAN is eligible.
+        if (connectivity == 0) return;
+        connection.GetAdapterId(out var adapter);
+        connection.GetNetwork(out var network);
+        network.GetCategory(out int category);
+        var profile = category switch
+        {
+            0 => Profile.Public,
+            1 => Profile.Private,
+            2 => Profile.DomainAuthenticated,
+            _ => Profile.Unknown
+        };
+        if (profiles.TryGetValue(adapter, out var previous) && previous != profile) profile = Profile.Unknown;
+        profiles[adapter] = profile;
+    }
+}
+
 [SupportedOSPlatform("windows")]
 internal sealed partial class NetworkList(ServerLog log) : INetworkProfileProvider, INetworkChangeMonitor
 {
@@ -144,18 +166,7 @@ internal sealed partial class NetworkList(ServerLog log) : INetworkProfileProvid
                 Marshal.ThrowExceptionForHR(hr);
                 if (hr == 1 && fetched == 0) break;
                 if (hr != 0 || fetched != 1 || connection == null) throw new InvalidDataException("NLM");
-                connection.GetAdapterId(out var adapter);
-                connection.GetNetwork(out var network);
-                network.GetCategory(out var category);
-                var profile = category switch
-                {
-                    0 => Profile.Public,
-                    1 => Profile.Private,
-                    2 => Profile.DomainAuthenticated,
-                    _ => Profile.Unknown
-                };
-                if (result.TryGetValue(adapter, out var previous) && previous != profile) profile = Profile.Unknown;
-                result[adapter] = profile;
+                NetworkProfiles.AddConnection(result, connection);
             }
         }
         catch (Exception ex)

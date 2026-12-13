@@ -47,9 +47,17 @@ try {
     }
 
     if (-not $id) { throw "No shared folder. $lastFailure" }
+    $head = Invoke-WebRequest "$base/device.xml" -Method Head -NoProxy -TimeoutSec 3
+    if ($head.StatusCode -ne 200 -or [long]($head.Headers['Content-Length'] -join '') -le 0) {
+        throw 'Unexpected device description HEAD response'
+    }
     $url = (Get-BrowseResult $id).'DIDL-Lite'.item.res.InnerText
     if (-not $url.StartsWith("$base/media/")) { throw 'Unexpected media URL' }
-    $result = Invoke-WebRequest $url -Headers @{ Range = 'bytes=2-5' } -NoProxy -TimeoutSec 5
+    $headers = @{ Range = 'bytes=2-5'; 'transferMode.dlna.org' = 'Background' }
+    $result = Invoke-WebRequest $url -Headers $headers -NoProxy -TimeoutSec 5
+    if (($result.Headers['transferMode.dlna.org'] -join '') -cne 'Background') {
+        throw 'Unexpected transfer mode'
+    }
     if ($result.StatusCode -ne 206 -or [Text.Encoding]::ASCII.GetString($result.Content) -ne '2345') {
         throw 'Unexpected range response'
     }

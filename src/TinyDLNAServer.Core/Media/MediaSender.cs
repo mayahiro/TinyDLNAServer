@@ -55,8 +55,10 @@ internal sealed class MediaSender(int limit, IFileBoundaryVerifier boundary, Ser
             headers.AcceptRanges = "bytes";
             headers.ETag = etag;
             headers.LastModified = lastModified;
-            headers["transferMode.dlna.org"] =
-                string.Equals(request.Headers["transferMode.dlna.org"], "Interactive", StringComparison.OrdinalIgnoreCase)
+            var modes = request.Headers["transferMode.dlna.org"];
+            string? mode = modes.Count == 1 ? modes[0] : null;
+            headers["transferMode.dlna.org"] = string.Equals(mode, "Background", StringComparison.OrdinalIgnoreCase)
+                ? "Background" : string.Equals(mode, "Interactive", StringComparison.OrdinalIgnoreCase)
                     ? "Interactive" : "Streaming";
             headers["contentFeatures.dlna.org"] = VideoTypes.Features;
             if (range.Status == 416)

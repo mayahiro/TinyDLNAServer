@@ -55,8 +55,10 @@ internal interface INetworkChangeMonitor : IDisposable
 internal sealed record Adapter(string Name, int Index, IPAddress Address, int Prefix, Profile Profile,
     bool Up, bool Multicast, bool Gateway, NetworkInterfaceType Type);
 
-internal sealed record Binding(IPAddress Address, int Index, IPNetwork Subnet)
+internal sealed record Binding(IPAddress Address, int Index, IPNetwork Subnet, bool SupportsMulticast)
 {
+    internal bool CanMulticast => SupportsMulticast && !IPAddress.IsLoopback(Address);
+
     internal bool Allows(IPAddress? source, IPNetwork[] extra)
     {
         if (source is null) return false;
@@ -76,10 +78,12 @@ internal sealed class NetworkSelection(INetworkProfileProvider profiles, ServerL
         var result = new List<Binding>();
         try
         {
-            var categories = profiles.Read();
+            var categories = settings.Mode == "explicit" ? null : profiles.Read();
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
             {
-                var profile = categories.GetValueOrDefault(Guid.TryParse(nic.Id, out var id) ? id : Guid.Empty);
+                var profile = categories?.GetValueOrDefault(Guid.TryParse(nic.Id, out var id) ? id : Guid.Empty)
+                    ?? Profile.Unknown;
+                var category = categories == null ? "判定対象外" : profile.ToString();
                 try
                 {
                     var info = nic.GetIPProperties();
@@ -94,11 +98,12 @@ internal sealed class NetworkSelection(INetworkProfileProvider profiles, ServerL
                             nic.OperationalStatus == OperationalStatus.Up, nic.SupportsMulticast, gateway,
                             nic.NetworkInterfaceType);
                         var reason = Exclusion(adapter, settings);
-                        log.Write($"NIC {nic.Name} {profile} {a.Address}/{a.PrefixLength} {reason ?? "採用"}");
+                        log.Write($"NIC {nic.Name} {category} {a.Address}/{a.PrefixLength} {reason ?? "採用"}");
                         if (reason == null)
-                            result.Add(new Binding(a.Address, index, Ipv4.Subnet(a.Address, a.PrefixLength)));
+                            result.Add(new Binding(a.Address, index, Ipv4.Subnet(a.Address, a.PrefixLength),
+                                adapter.Multicast && adapter.Type != NetworkInterfaceType.Loopback));
                     }
-                    if (!hasIp) log.Write($"NIC {nic.Name} {profile} IPv4 なし");
+                    if (!hasIp) log.Write($"NIC {nic.Name} {category} IPv4 なし");
                 }
                 catch (Exception ex) when (ex is NetworkInformationException or PlatformNotSupportedException)
                 {

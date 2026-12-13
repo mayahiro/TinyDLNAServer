@@ -5,13 +5,30 @@ namespace TinyDLNAServer;
 
 internal sealed class PendingSearches
 {
-    private readonly SemaphoreSlim _slots = new(64, 64);
+    private readonly Lock _gate = new();
+    private int _active;
+    private TaskCompletionSource? _drained;
 
     internal bool Schedule(Search query, CancellationToken network, CancellationToken generation, Func<int, CancellationToken, Task> send)
     {
-        if (!_slots.Wait(0)) return false;
+        lock (_gate)
+        {
+            if (_drained != null || _active >= 64) return false;
+            _active++;
+        }
         _ = RespondAsync(query, network, generation, send);
         return true;
+    }
+
+    // Seal admission before cancellation so a receiver cannot register work after the final send.
+    internal Task Close()
+    {
+        lock (_gate)
+        {
+            _drained ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_active == 0) _drained.TrySetResult();
+            return _drained.Task;
+        }
     }
 
     private async Task RespondAsync(Search query, CancellationToken network, CancellationToken generation,
@@ -29,7 +46,11 @@ internal sealed class PendingSearches
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException) { }
-        finally { _slots.Release(); }
+        finally
+        {
+            lock (_gate)
+                if (--_active == 0) _drained?.TrySetResult();
+        }
     }
 }
 
@@ -53,34 +74,66 @@ internal sealed class Discovery : IAsyncDisposable
 
     internal void Start()
     {
+        bool advertise = _context.Bindings.Any(nic => nic.CanMulticast);
+        // Unix multicast needs a shared wildcard socket. Unicast-only hosts can bind each address directly.
+        bool shareReceiver = !OperatingSystem.IsWindows() && advertise;
         foreach (var nic in _context.Bindings)
         {
-            var address = nic.Address;
-            var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-            var packets = new Advertisements(_context.Settings, address, _context.BootId, _context.ConfigId);
-            var channel = new Channel(nic, sender, packets);
-            _channels.Add(channel);
-            sender.Bind(new IPEndPoint(address, 0));
-            sender.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, address.GetAddressBytes());
-            sender.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 4);
-            var receiver = OperatingSystem.IsWindows() ? Receiver(address) :
-                _receivers.Count == 0 ? Receiver(IPAddress.Any) : _receivers[0];
-            receiver.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
-                new MulticastOption(Group.Address, address));
+            if (!nic.CanMulticast)
+                _context.Log.Write($"SSDP 自動検出制限あり {nic.Address} マルチキャスト対象外", Level.Warning);
+            try { AddChannel(nic, shareReceiver); }
+            catch (SocketException ex) when (!nic.CanMulticast)
+            {
+                _context.Log.Write($"SSDP ユニキャスト利用不可 {nic.Address} {ex.SocketErrorCode}", Level.Warning);
+            }
         }
         foreach (var receiver in _receivers) _loops.Add(ReceiveAsync(receiver, _stop.Token));
-        _loops.Add(AdvertiseAsync(_stop.Token));
+        if (advertise) _loops.Add(AdvertiseAsync(_stop.Token));
+    }
+
+    private void AddChannel(Binding nic, bool shareReceiver)
+    {
+        var address = nic.Address;
+        var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        try
+        {
+            sender.Bind(new IPEndPoint(address, 0));
+            var receiver = !shareReceiver ? Receiver(address) :
+                _receivers.Count == 0 ? Receiver(IPAddress.Any) : _receivers[0];
+            if (nic.CanMulticast)
+            {
+                sender.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, address.GetAddressBytes());
+                sender.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 4);
+                receiver.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
+                    new MulticastOption(Group.Address, address));
+            }
+            var packets = new Advertisements(_context.Settings, address, _context.BootId, _context.ConfigId);
+            _channels.Add(new Channel(nic, sender, packets));
+        }
+        catch
+        {
+            sender.Dispose();
+            throw;
+        }
     }
 
     private Socket Receiver(IPAddress local)
     {
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        _receivers.Add(socket);
-        socket.ExclusiveAddressUse = false;
-        socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
-        socket.Bind(new IPEndPoint(local, 1900));
-        return socket;
+        try
+        {
+            socket.ExclusiveAddressUse = false;
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
+            socket.Bind(new IPEndPoint(local, 1900));
+            _receivers.Add(socket);
+            return socket;
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     private async Task ReceiveAsync(Socket socket, CancellationToken token)
@@ -102,7 +155,7 @@ internal sealed class Discovery : IAsyncDisposable
                     var nic = channel.Nic;
                     if (nic.Index != result.PacketInformation.Interface ||
                         (!local.Equals(IPAddress.Any) && !nic.Address.Equals(local)) ||
-                        (!multicast && !nic.Address.Equals(destination)) ||
+                        (multicast ? !nic.CanMulticast : !nic.Address.Equals(destination)) ||
                         !nic.Allows(source.Address, _context.Extra)) continue;
                     var current = _context.Publication();
                     var request = Search.Parse(data.AsSpan(0, result.ReceivedBytes), multicast, channel.Packets.Targets);
@@ -138,6 +191,7 @@ internal sealed class Discovery : IAsyncDisposable
     {
         foreach (var channel in _channels)
         {
+            if (!channel.Nic.CanMulticast) continue;
             try
             {
                 foreach (var bytes in alive ? channel.Packets.Alive : channel.Packets.Bye)
@@ -152,19 +206,25 @@ internal sealed class Discovery : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        using var timeout = new CancellationTokenSource(1000);
+        var drained = _pending.Close();
         _stop.Cancel();
         foreach (var socket in _receivers) socket.Dispose();
         try
         {
-            try { await Task.WhenAll(_loops); }
+            try { await Task.WhenAll(_loops).WaitAsync(timeout.Token); }
             catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException) { }
-            if (_loops.Count == 0) return;
-            using var timeout = new CancellationTokenSource(1000);
+            timeout.Token.ThrowIfCancellationRequested();
+            await drained.WaitAsync(timeout.Token);
+            if (_loops.Count == 0 || !_channels.Any(c => c.Nic.CanMulticast)) return;
             await NotifyAsync(false, timeout.Token);
             await Task.Delay(100, timeout.Token);
             await NotifyAsync(false, timeout.Token);
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            _context.Log.Write("SSDP の停止処理が制限時間を超えました", Level.Warning);
+        }
         finally
         {
             foreach (var channel in _channels) channel.Sender.Dispose();

@@ -115,8 +115,52 @@ internal static partial class Tests
 
     private static DlnaServerRuntime Runtime(ICatalogScanner? scanner = null, Func<NetworkSettings, Binding[]>? select = null,
         Func<HostContext, Task<IAsyncDisposable>>? listen = null) =>
-        new(Boundary, select ?? (_ => [Local]), _log, (_, _) => { }, scanner,
+        new(Boundary, select ?? (_ => [Local]), _log, _ => { }, scanner,
             listen ?? (_ => Task.FromResult<IAsyncDisposable>(new FakeHost())));
+
+    private static async Task TrayBehavior()
+    {
+        var file = Path.Combine(_root, "Folder with spaces", "config.jsonc");
+        var system = Path.Combine(_root, "System");
+        foreach (int code in new[] { 33, 31, 5, 2, 0, 32 })
+        {
+            int calls = 0;
+            nint result = TrayFiles.OpenConfiguration(file, system, (path, args) =>
+            {
+                if (++calls == 1)
+                {
+                    Check(path == file && args == null);
+                    return code;
+                }
+                Check(path == Path.Combine(system, "notepad.exe") && args == $"\"{file}\"");
+                return 42;
+            });
+            Check(code == 31 ? calls == 2 && result == 42 : calls == 1 && result == code);
+        }
+        Check(TrayFiles.OpenConfiguration(file, "relative", (_, args) => args == null ? 31 : 42) == 31);
+
+        var updates = new System.Collections.Concurrent.ConcurrentQueue<ServerUpdate>();
+        bool fail = false;
+        var lan = new Binding(IPAddress.Parse("192.0.2.1"), 2, IPNetwork.Parse("192.0.2.0/24"), true);
+        var runtime = new DlnaServerRuntime(Boundary, _ => [Local, lan], _log, updates.Enqueue,
+            listen: _ => fail ? throw new IOException() : Task.FromResult<IAsyncDisposable>(new FakeHost()));
+        try
+        {
+            await runtime.ReloadConfigAsync(() => throw new InvalidDataException());
+            Check(updates.TryDequeue(out var first) && first.StartupError && first.Notice != null);
+            await runtime.ReloadConfigAsync(() => throw new InvalidDataException());
+            Check(updates.TryDequeue(out var retry) && !retry.StartupError && retry.Notice != null);
+            await runtime.ReloadConfigAsync(() => Config());
+            Check(updates.TryDequeue(out var running) && running.Text.Contains("自動検出制限あり"));
+            await runtime.ReloadConfigAsync(() => throw new InvalidDataException());
+            Check(runtime.State == ServerState.Running && updates.Any(u => u.Notice != null));
+            fail = true;
+            await runtime.HandleNetworkChangeAsync();
+            Check(runtime.State == ServerState.Error && updates.Last().Notice != null);
+            Check(updates.All(u => !u.StartupError));
+        }
+        finally { await runtime.StopAsync(); }
+    }
 
     private static async Task Revocation()
     {
@@ -180,7 +224,7 @@ internal static partial class Tests
 
         attempts = 0;
         bool missing = false;
-        var second = new Binding(IPAddress.Parse("127.0.0.2"), 2, Local.Subnet);
+        var second = new Binding(IPAddress.Parse("127.0.0.2"), 2, Local.Subnet, false);
         var partial = Runtime(select: _ => missing ? [] : attempts == 0 ? [Local, second] : [Local], listen: context =>
         {
             if (++attempts == 1) throw new SocketException((int)SocketError.AddressNotAvailable);
@@ -291,6 +335,40 @@ internal static partial class Tests
             Check(active!.BootId > old.BootId && !active.Stop.IsCancellationRequested);
         }
         finally { await runtime.StopAsync(); }
+    }
+
+    private static async Task ShutdownRace()
+    {
+        HostContext? active = null;
+        var runtime = Runtime(listen: ctx =>
+        {
+            active = ctx;
+            return Task.FromResult<IAsyncDisposable>(new FakeHost());
+        });
+        using var resume = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await runtime.ReloadConfigAsync(() => Config());
+            using var registration = active!.Stop.Register(() =>
+            {
+                entered.TrySetResult();
+                Check(resume.Wait(TimeSpan.FromSeconds(10)));
+            });
+            var changing = Task.Run(runtime.NetworkChanged);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var stopping = Task.Run(runtime.StopAsync);
+            try
+            {
+                await Until(() => runtime.State == ServerState.Stopping);
+                Check(!stopping.IsCompleted);
+            }
+            finally { resume.Set(); }
+            await Task.WhenAll(changing, stopping).WaitAsync(TimeSpan.FromSeconds(3));
+            runtime.NetworkChanged();
+            Check(runtime.State == ServerState.Stopped);
+        }
+        finally { resume.Set(); await runtime.StopAsync(); }
     }
 
     private static async Task Shutdown()

@@ -12,7 +12,7 @@ internal static partial class Tests
 {
     private static readonly IFileBoundaryVerifier Boundary = OperatingSystem.IsWindows()
         ? new WindowsBoundary() : new DevelopmentPlatform();
-    private static readonly Binding Local = new(IPAddress.Loopback, 1, IPNetwork.Parse("127.0.0.0/8"));
+    private static readonly Binding Local = new(IPAddress.Loopback, 1, IPNetwork.Parse("127.0.0.0/8"), true);
     private static string _root = "";
     private static ServerLog _log = null!;
 
@@ -21,10 +21,14 @@ internal static partial class Tests
         (string Name, Func<Task> Run)[] tests =
         [
             ("JSONC defaults, validation and logging", Configuration),
+            ("Tray editor fallback and runtime notifications", TrayBehavior),
             ("Private profile, explicit selection and subnets", Network),
+            ("Connected NLM profiles and explicit loopback selection", ProfileSelection),
             ("Stable IDs, fingerprints and share order", StableIds),
             ("Handle boundary and post-scan replacement", BoundaryChecks),
             ("HTTP byte ranges and validators", Ranges),
+            ("Static HEAD, allowed methods and access checks", StaticMethods),
+            ("DLNA transfer modes for full and ranged media", TransferModes),
             ("File shrink, early EOF and cleanup", Shrink),
             ("Rescan, revocation and stale publication", Revocation),
             ("Rollback, partial binding and network loss", ReloadFailure),
@@ -32,11 +36,13 @@ internal static partial class Tests
             ("Watcher overflow and changes during scans", Watcher),
             ("Live file system changes and network revocation", LiveChanges),
             ("SSDP parsing, delayed responses and cancellation", DiscoveryChecks),
+            ("SSDP admission and in-flight response drain", SearchShutdown),
             ("SOAP contracts, metadata, faults and escaping", SoapChecks),
             ("Concurrent two-pass Browse and bounded queue", LargeBrowse),
             ("Browse 100,000 videos with a counting destination", FullCatalog),
             ("Kestrel loopback discovery documents, Browse and media", Loopback),
-            ("Cancelled shutdown and idempotent stop", Shutdown)
+            ("Cancelled shutdown and idempotent stop", Shutdown),
+            ("Network callback overlapping shutdown", ShutdownRace)
         ];
         int failed = 0;
         foreach (var test in tests)
@@ -118,13 +124,19 @@ internal static partial class Tests
             """{"shares":[{"name":"a","path":"x","id":"b"},{"name":"b","path":"y","id":"B"}]}""",
             """{"network":{"allowedCidrs":["0.0.0.0/0"]}}""", """{"media":{"followSymlinks":true}}""",
             """{"logging":{"level":"off"}}""", """{"network":null}""", """{"limits":{"maxConcurrentConnections":-1}}""",
-            """{"network":{"port":8200,"port":80}}""", """{"serverUuid":"bad"}"""
+            """{"network":{"port":8200,"port":80}}""", """{"serverUuid":"bad"}""",
+            """{"friendlyName":"\uD800"}""", """{"shares":[{"name":"\uFFFE","path":"x"}]}"""
         })
         {
             File.WriteAllText(path, invalid);
             try { Settings.Load(path); throw new InvalidOperationException(invalid); }
             catch (Exception ex) when (ex is JsonException or InvalidDataException) { }
         }
+        File.WriteAllText(path, """{"friendlyName":"\uFFFF"}""");
+        try { Settings.Load(path); throw new InvalidOperationException("Invalid XML label accepted"); }
+        catch (InvalidDataException ex) { Check(ex.Message.Contains("friendlyName", StringComparison.Ordinal)); }
+        File.WriteAllText(path, """{"friendlyName":"\uD840\uDC00"}""");
+        Check(Settings.Load(path).FriendlyName == "\U00020000");
         _log.Configure(new LogSettings("Information", 1, 3));
         for (int i = 0; i < 5; i++) _log.Write(new string('a', 600000));
         Check(Directory.GetFiles(_log.Folder).Length == 3);
@@ -141,11 +153,15 @@ internal static partial class Tests
         foreach (var profile in new[] { Profile.Unknown, Profile.Public, Profile.DomainAuthenticated })
             Check(NetworkSelection.Exclusion(nic with { Profile = profile }, auto) != null);
         Check(NetworkSelection.Exclusion(nic with { Gateway = false }, auto) != null);
+        Check(NetworkSelection.Exclusion(nic with { Multicast = false }, auto) != null);
+        Check(NetworkSelection.Exclusion(nic with { Multicast = false },
+            auto with { Mode = "explicit", BindAddresses = [ip.ToString()] }) == null);
         Check(NetworkSelection.Exclusion(nic with { Gateway = false, Profile = Profile.Public },
             auto with { Mode = "explicit", Interfaces = [nic.Name] }) == null);
         foreach (var bad in new[] { "0.0.0.0", "255.255.255.255", "224.0.0.1", "169.254.1.2", "::1", "1.1" })
             Check(!Ipv4.IsBinding(bad));
-        var link = new Binding(ip, 7, Ipv4.Subnet(ip, 24));
+        var link = new Binding(ip, 7, Ipv4.Subnet(ip, 24), true);
+        Check(link.CanMulticast && !(link with { SupportsMulticast = false }).CanMulticast && !Local.CanMulticast);
         Check(link.Allows(IPAddress.Parse("::ffff:192.0.2.20"), []));
         var remote = IPAddress.Parse("198.51.100.9");
         Check(!link.Allows(remote, []) && link.Allows(remote, [IPNetwork.Parse("198.51.100.0/24")]));
@@ -154,6 +170,68 @@ internal static partial class Tests
         ctx.Connection.RemoteIpAddress = remote;
         new HttpDispatcher(Host(Config(), MediaCatalogSnapshot.Empty, link)).DispatchAsync(ctx).GetAwaiter().GetResult();
         Check(ctx.Response.StatusCode == 403);
+        return Task.CompletedTask;
+    }
+
+    private sealed class ProfileProvider : INetworkProfileProvider
+    {
+        internal int Reads;
+        public IReadOnlyDictionary<Guid, Profile> Read()
+        {
+            Reads++;
+            return new Dictionary<Guid, Profile>();
+        }
+    }
+
+    // Model the NLM interfaces without requiring Windows or changing any adapter settings.
+    private sealed class Connection(Guid adapter, int connectivity, int category) : INetworkConnection, INetwork
+    {
+        public void GetConnectivity(out int value) => value = connectivity;
+        public void GetAdapterId(out Guid value) => value = adapter;
+        public void GetNetwork(out INetwork network)
+        {
+            Check(connectivity != 0);
+            network = this;
+        }
+        public void GetCategory(out int value) => value = category;
+        public void GetTypeInfoCount() => throw new NotSupportedException();
+        public void GetTypeInfo() => throw new NotSupportedException();
+        public void GetIdsOfNames() => throw new NotSupportedException();
+        public void Invoke() => throw new NotSupportedException();
+        public void IsConnectedToInternet() => throw new NotSupportedException();
+        public void IsConnected() => throw new NotSupportedException();
+        public void GetConnectionId() => throw new NotSupportedException();
+        public void GetName() => throw new NotSupportedException();
+        public void SetName() => throw new NotSupportedException();
+        public void GetDescription() => throw new NotSupportedException();
+        public void SetDescription() => throw new NotSupportedException();
+        public void GetNetworkId() => throw new NotSupportedException();
+        public void GetDomainType() => throw new NotSupportedException();
+        public void GetNetworkConnections() => throw new NotSupportedException();
+        public void GetTimeCreatedAndConnected() => throw new NotSupportedException();
+        public void GetConnectivity() => throw new NotSupportedException();
+    }
+
+    private static Task ProfileSelection()
+    {
+        var profiles = new Dictionary<Guid, Profile>();
+        foreach (int category in new[] { 0, 2, 99 })
+        {
+            var adapter = Guid.NewGuid();
+            NetworkProfiles.AddConnection(profiles, new Connection(adapter, 0, category));
+            Check(!profiles.ContainsKey(adapter));
+            NetworkProfiles.AddConnection(profiles, new Connection(adapter, 0x20, 1));
+            NetworkProfiles.AddConnection(profiles, new Connection(adapter, 0, category));
+            Check(profiles[adapter] == Profile.Private);
+            NetworkProfiles.AddConnection(profiles, new Connection(adapter, 1, category));
+            NetworkProfiles.AddConnection(profiles, new Connection(adapter, 0x40, 1));
+            Check(profiles[adapter] == Profile.Unknown);
+        }
+        var provider = new ProfileProvider();
+        var selector = new NetworkSelection(provider, _log);
+        var loopback = selector.Select(new NetworkSettings { Mode = "explicit", BindAddresses = ["127.0.0.1"] });
+        Check(provider.Reads == 0 && loopback.Length == 1 && !loopback[0].CanMulticast);
+        Check(selector.Select(new NetworkSettings()).Length == 0 && provider.Reads == 1);
         return Task.CompletedTask;
     }
 

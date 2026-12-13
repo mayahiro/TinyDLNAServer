@@ -34,10 +34,10 @@ internal static class Program
             IFileBoundaryVerifier boundary = OperatingSystem.IsWindows() ? new WindowsBoundary() : dev;
             var tray = OperatingSystem.IsWindows() && !console ? new Tray(log) : null;
             bool monitoring = false;
-            var runtime = new DlnaServerRuntime(boundary, n => monitoring ? selection.Select(n) : [], log, (text, notice) =>
+            var runtime = new DlnaServerRuntime(boundary, n => monitoring ? selection.Select(n) : [], log, update =>
             {
-                if (OperatingSystem.IsWindows() && tray != null) tray.Update(text, notice);
-                else Console.WriteLine(notice ?? text);
+                if (OperatingSystem.IsWindows() && tray != null) tray.Update(update);
+                else Console.WriteLine(update.Notice ?? update.Text);
             });
             windows?.Subscribe(runtime.NetworkChanged);
             void Changed(object? sender, EventArgs e) => runtime.NetworkChanged();

@@ -82,8 +82,12 @@ internal sealed record Settings
             if (!valid) throw new InvalidDataException($"設定値が不正です ({field})");
         }
 
-        static bool Label(string? value) => !string.IsNullOrWhiteSpace(value)
-            && value.Length <= 255 && !value.Any(char.IsControl) && XmlConvert.VerifyXmlChars(value) == value;
+        static bool Label(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value.Length > 255 || value.Any(char.IsControl)) return false;
+            try { XmlConvert.VerifyXmlChars(value); return true; }
+            catch (XmlException) { return false; }
+        }
 
         if (Network is null || Media is null || Limits is null || Logging is null || Shares is null ||
             Network.BindAddresses is null || Network.Interfaces is null || Network.ExcludeInterfaces is null ||

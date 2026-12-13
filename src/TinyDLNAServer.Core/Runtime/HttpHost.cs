@@ -139,15 +139,16 @@ internal sealed class HttpDispatcher(HostContext host)
                 _ => null
             };
             if (data == null) { response.StatusCode = 404; return; }
-            if (!HttpMethods.IsGet(request.Method))
+            bool head = HttpMethods.IsHead(request.Method);
+            if (!head && !HttpMethods.IsGet(request.Method))
             {
                 response.StatusCode = 405;
-                response.Headers.Allow = "GET";
+                response.Headers.Allow = "GET, HEAD";
                 return;
             }
             response.ContentType = path.EndsWith(".png", StringComparison.Ordinal) ? "image/png" : Descriptions.XmlType;
             response.ContentLength = data.Length;
-            await response.Body.WriteAsync(data, linked.Token);
+            if (!head) await response.Body.WriteAsync(data, linked.Token);
         }
         catch (BadHttpRequestException ex) { response.StatusCode = ex.StatusCode; }
         catch (Exception ex) when (ex is IOException or OperationCanceledException) { context.Abort(); }
