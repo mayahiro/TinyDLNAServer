@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsTestProject>false</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/TinyDLNAServer.Core/TinyDLNAServer.Core.csproj" />
+    <ProjectReference Include="../../src/TinyDLNAServer.App/TinyDLNAServer.App.csproj" />
+  </ItemGroup>
+  <Target Name="RunAcceptanceTests" BeforeTargets="VSTest" DependsOnTargets="Build">
+    <Exec Command="dotnet &quot;$(TargetPath)&quot;" />
+  </Target>
+</Project>

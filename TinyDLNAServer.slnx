@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/TinyDLNAServer.Core/TinyDLNAServer.Core.csproj" />
+    <Project Path="src/TinyDLNAServer.App/TinyDLNAServer.App.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/TinyDLNAServer.Tests/TinyDLNAServer.Tests.csproj" />
+  </Folder>
+</Solution>

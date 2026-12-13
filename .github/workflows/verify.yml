@@ -1,0 +1,44 @@
+name: Verify
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet build TinyDLNAServer.slnx -c Release
+      - run: dotnet test TinyDLNAServer.slnx -c Release --no-restore
+      - name: Check the Windows single-file build from macOS
+        if: runner.os == 'macOS'
+        run: >-
+          dotnet publish src/TinyDLNAServer.App -c Release -r win-x64 --self-contained true
+          -p:PublishSingleFile=true -p:PublishTrimmed=true -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true -o artifacts/trimmed
+      - name: Publish Windows Native AOT
+        if: runner.os == 'Windows'
+        run: >-
+          dotnet publish src/TinyDLNAServer.App -c Release -r win-x64 -p:PublishAot=true
+          -p:OptimizationPreference=Size -p:IlcTreatWarningsAsErrors=true -o artifacts/native
+      - name: Run the portable executable in isolation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/WindowsSmoke.ps1 -Executable ./artifacts/native/TinyDLNAServer.exe
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: TinyDLNAServer-win-x64
+          path: artifacts/native/TinyDLNAServer.exe
+          if-no-files-found: error

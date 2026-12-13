@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <InternalsVisibleTo Include="TinyDLNAServer" />
+    <EmbeddedResource Include="Upnp/*.png" />
+  </ItemGroup>
+</Project>
